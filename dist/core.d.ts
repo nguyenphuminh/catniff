@@ -42,6 +42,7 @@ export declare class Tensor {
         number[]
     ];
     static broadcastShapes(shapeA: number[], shapeB: number[]): number[];
+    static stridedIndices(shape: number[], strides: number[], offset: number): Int32Array;
     static indexToCoords(index: number, strides: number[]): number[];
     static coordsToUnbroadcastedIndex(coords: number[], shape: number[], strides: number[]): number;
     static coordsToIndex(coords: number[], strides: number[]): number;
@@ -85,11 +86,13 @@ export declare class Tensor {
             dimSize: number;
         }) => void;
         needsShareCounts?: boolean;
+        needsNonZeroProducts?: boolean;
         gradientFn: (options: {
             outputValue: MemoryBuffer;
             originalValue: MemoryBuffer;
             dimSize: number;
             shareCounts: MemoryBuffer;
+            nonZeroProducts: MemoryBuffer;
             realIndex: number;
             outIndex: number;
         }) => number;
@@ -215,6 +218,7 @@ export declare class Tensor {
     erfc(): Tensor;
     erfinv(): Tensor;
     dot(other: TensorValue | Tensor): Tensor;
+    static matmulKernel(a: MemoryBuffer, aOffset: number, aRowStride: number, aColStride: number, b: MemoryBuffer, bOffset: number, bRowStride: number, bColStride: number, c: MemoryBuffer, cOffset: number, rows: number, inner: number, cols: number): void;
     mm(other: TensorValue | Tensor): Tensor;
     bmm(other: TensorValue | Tensor): Tensor;
     mv(other: TensorValue | Tensor): Tensor;

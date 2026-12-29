@@ -91,7 +91,7 @@ export class Tensor {
 
         let subA = tensorValue;
 
-        while (typeof subA !== "number") {
+        while (typeof subA !== "number" && typeof subA !== "undefined") {
             shape.push(subA.length);
             subA = subA[0];
         }
@@ -161,6 +161,44 @@ export class Tensor {
         }
 
         return newShape;
+    }
+
+    // Utility to list, for every position of a tensor in row-major order, where its element sits in the buffer.
+    // Walks the innermost dim in a tight loop and the outer dims like an odometer, so nothing is allocated per element
+    static stridedIndices(shape: number[], strides: number[], offset: number): Int32Array {
+        const size = Tensor.shapeToSize(shape);
+        const indices = new Int32Array(size);
+
+        if (size === 0) return indices;
+        if (shape.length === 0) {
+            indices[0] = offset;
+            return indices;
+        }
+
+        const lastDim = shape.length - 1;
+        const innerSize = shape[lastDim];
+        const innerStride = strides[lastDim];
+        const outerCoords = new Array(lastDim).fill(0);
+        let base = offset;
+
+        for (let start = 0; start < size; start += innerSize) {
+            for (let j = 0; j < innerSize; j++) {
+                indices[start + j] = base + j * innerStride;
+            }
+
+            // Advance the outer dims by one position
+            for (let dim = lastDim - 1; dim >= 0; dim--) {
+                outerCoords[dim]++;
+                base += strides[dim];
+
+                if (outerCoords[dim] < shape[dim]) break;
+
+                base -= strides[dim] * shape[dim];
+                outerCoords[dim] = 0;
+            }
+        }
+
+        return indices;
     }
 
     // Utility to convert flat index to array of coordinates
@@ -260,12 +298,14 @@ export class Tensor {
 
         // First tensor is scalar
         if (tA.shape.length === 0) {
-            return Tensor.elementWiseSelf(tB.cast(outputDtype), (a) => op(a, tA.value[0]));
+            const a = tA.value[0];
+            return Tensor.elementWiseSelf(tB.cast(outputDtype), (b) => op(a, b));
         }
 
         // Second tensor is scalar
         if (tB.shape.length === 0) {
-            return Tensor.elementWiseSelf(tA.cast(outputDtype), (a) => op(a, tB.value[0]));
+            const b = tB.value[0];
+            return Tensor.elementWiseSelf(tA.cast(outputDtype), (a) => op(a, b));
         }
 
         // Pad + broadcast shape
@@ -278,17 +318,24 @@ export class Tensor {
         // Check fast path conditions of two tensors
         const aFastPath = tA.isContiguous() && tA.numel === outputSize;
         const bFastPath = tB.isContiguous() && tB.numel === outputSize;
+        const valueA = tA.value, valueB = tB.value;
 
-        for (let i = 0; i < outputSize; i++) {
-            // Get coordinates from 1D index
-            const coordsOutput = aFastPath && bFastPath ? [] : Tensor.indexToCoords(i, outputStrides);
-            // Convert the coordinates to 1D index of flattened A with respect to A's shape
-            const indexA = aFastPath ? i : Tensor.coordsToUnbroadcastedIndex(coordsOutput, paddedAShape, paddedAStrides);
-            // Convert the coordinates to 1D index of flattened B with respect to B's shape
-            const indexB = bFastPath ? i : Tensor.coordsToUnbroadcastedIndex(coordsOutput, paddedBShape, paddedBStrides);
+        if (aFastPath && bFastPath) {
+            // Same shape and both contiguous: walk the two buffers side by side
+            const offsetA = tA.offset, offsetB = tB.offset;
 
-            // Calculate with op
-            outputValue[i] = op(tA.value[indexA + tA.offset], tB.value[indexB + tB.offset]);
+            for (let i = 0; i < outputSize; i++) {
+                outputValue[i] = op(valueA[i + offsetA], valueB[i + offsetB]);
+            }
+        } else {
+            // Broadcast or strided: find each operand's buffer index for every output position up front.
+            // A broadcast dim gets stride 0, so the same element is reused along it
+            const indicesA = Tensor.stridedIndices(outputShape, paddedAShape.map((dim, i) => dim === 1 ? 0 : paddedAStrides[i]), tA.offset);
+            const indicesB = Tensor.stridedIndices(outputShape, paddedBShape.map((dim, i) => dim === 1 ? 0 : paddedBStrides[i]), tB.offset);
+
+            for (let i = 0; i < outputSize; i++) {
+                outputValue[i] = op(valueA[indicesA[i]], valueB[indicesB[i]]);
+            }
         }
 
         return new Tensor(outputValue, {
@@ -324,10 +371,10 @@ export class Tensor {
                 outputValue[index] = op(tA.value[index + tA.offset]);
             }
         } else {
+            const indices = Tensor.stridedIndices(tA.shape, tA.strides, tA.offset);
+
             for (let index = 0; index < outputSize; index++) {
-                const outputCoords = Tensor.indexToCoords(index, outputStrides);
-                const originalIndex = tA.offset + Tensor.coordsToIndex(outputCoords, tA.strides);
-                outputValue[index] = op(tA.value[originalIndex]);
+                outputValue[index] = op(tA.value[indices[index]]);
             }
         }
 
@@ -424,11 +471,21 @@ export class Tensor {
         const reducedGrad = accumGrad.sum(axesToReduce, true);
         const squeezedGrad = reducedGrad.squeeze(axesToSqueeze);
 
+        const castedGrad = squeezedGrad.cast(tensor.dtype);
+
         if (typeof tensor.grad === "undefined") {
-            // Force default grad to have same shape and dtype as original tensor
-            tensor.grad = Tensor.zerosLike(tensor).add(squeezedGrad.cast(tensor.dtype));
+            // The stored grad must have the tensor's exact shape and be contiguous from offset 0, since backward
+            // functions read its buffer directly. If it already is, store it as is - adding it to zeros only copies it
+            const sameShape = castedGrad.shape.length === shape.length && castedGrad.shape.every((dim, i) => dim === shape[i]);
+
+            if (sameShape && castedGrad.offset === 0 && castedGrad.isContiguous()) {
+                tensor.grad = castedGrad;
+            } else {
+                // Force default grad to have same shape and dtype as original tensor
+                tensor.grad = Tensor.zerosLike(tensor).add(castedGrad);
+            }
         } else {
-            tensor.grad = tensor.grad.add(squeezedGrad.cast(tensor.dtype));
+            tensor.grad = tensor.grad.add(castedGrad);
         }
     }
 
@@ -471,11 +528,10 @@ export class Tensor {
         const outputSize = this.numel;
         const outputValue = new TypedArray[this.dtype](outputSize);
 
-        for (let index = 0; index < outputSize; index++) {
-            const outputCoords = Tensor.indexToCoords(index, outputStrides);
-            const originalIndex = Tensor.coordsToIndex(outputCoords, this.strides);
+        const indices = Tensor.stridedIndices(this.shape, this.strides, this.offset);
 
-            outputValue[index] = this.value[this.offset + originalIndex];
+        for (let index = 0; index < outputSize; index++) {
+            outputValue[index] = this.value[indices[index]];
         }
 
         const out = new Tensor(outputValue, {
@@ -637,8 +693,8 @@ export class Tensor {
     permute(dims: number[]): Tensor {
         dims = Tensor.normalizeDims(dims, this.shape.length);
 
-        if (dims.length !== this.shape.length) {
-            throw new Error("Permutation must specify all dimensions");
+        if (dims.length !== this.shape.length || new Set(dims).size !== dims.length) {
+            throw new Error("Permutation must specify every dimension exactly once");
         }
 
         // Compute new shape and strides
@@ -691,7 +747,7 @@ export class Tensor {
 
         // Init necessary stuff for indexing
         const reducedShape = this.shape.slice(1);
-        const reducedStrides = this.strides.slice(1);
+        const reducedStrides = Tensor.getStrides(reducedShape);
         const elementsPerIndex = Tensor.shapeToSize(reducedShape);
 
         // Init output data
@@ -738,7 +794,7 @@ export class Tensor {
                     for (let j = 0; j < elementsPerIndex; j++) {
                         const fullCoords = Tensor.indexToCoords(j, reducedStrides);
                         fullCoords.unshift(originalRowIndex);
-                        const targetIndex = Tensor.coordsToIndex(fullCoords, this.strides);
+                        const targetIndex = Tensor.coordsToIndex(fullCoords, grad.strides);
 
                         grad.value[targetIndex] += outGrad.value[sourceStart + j];
                     }
@@ -753,7 +809,7 @@ export class Tensor {
 
     // Tensor indexing
     index(indices: Tensor | TensorValue): Tensor {
-        const tensorIndices = this.handleOther(indices, false).clone();
+        const tensorIndices = (indices instanceof Tensor ? indices : new Tensor(indices, { dtype: "int32", device: this.device })).clone();
 
         if (tensorIndices.shape.length === 0) {
             return this.indexWithArray([tensorIndices.value[0]]).squeeze(0);
@@ -778,6 +834,7 @@ export class Tensor {
 
         const newShape = [];
         const newStrides = [];
+        const starts: number[] = [];
         let newOffset = this.offset;
 
         // Pad ranges to match tensor dimensions
@@ -811,6 +868,7 @@ export class Tensor {
 
             newShape.push(newDimSize);
             newStrides.push(stride * step);
+            starts.push(start);
 
             newOffset += start * stride;
         }
@@ -843,11 +901,9 @@ export class Tensor {
 
                     for (let dim = 0; dim < slicedCoords.length; dim++) {
                         const coord = slicedCoords[dim];
-                        const range = paddedRanges[dim] ?? [];
-                        const start = range[0] ?? 0;
-                        const step = range[2] ?? 1;
-                        const normalizedStart = start < 0 ? start + this.shape[dim] : start;
-                        originalCoords[dim] = normalizedStart + coord * step;
+                        const step = paddedRanges[dim]?.[2] ?? 1;
+                        // Same normalized, clamped start as the forward pass
+                        originalCoords[dim] = starts[dim] + coord * step;
                     }
 
                     // Get flat indices with offsets
@@ -1137,7 +1193,7 @@ export class Tensor {
             offset: 0,
             numel: outputSize,
             device: this.device,
-            dtype: this.dtype
+            dtype: outputDtype
         });
 
         if (this.requiresGrad) {
@@ -1235,10 +1291,11 @@ export class Tensor {
             out.requiresGrad = true;
             out.children.push(this);
             out.gradFn = () => {
+                const sortedDims = [...dims].sort((a, b) => a - b);
                 let restoredGrad = (out.grad as Tensor);
 
-                for (let i = dims.length - 1; i >= 0; i--) {
-                    restoredGrad = restoredGrad.unsqueeze(dims[i]);
+                for (let i = 0; i < sortedDims.length; i++) {
+                    restoredGrad = restoredGrad.unsqueeze(sortedDims[i]);
                 }
 
                 Tensor.addGrad(this, restoredGrad);
@@ -1251,7 +1308,12 @@ export class Tensor {
     // Tensor unsqueeze - adds dimension of size 1 at specified position
     unsqueeze(dim: number): Tensor {
         // Handle negative indices
-        if (dim < 0) { dim += this.shape.length }
+        if (dim < 0) { dim += this.shape.length + 1 }
+
+        // If dimension out of bound, throw error
+        if (dim > this.shape.length || dim < 0) {
+            throw new Error("Dimension does not exist to unsqueeze");
+        }
 
         let thisValue = this.value;
 
@@ -1429,11 +1491,13 @@ export class Tensor {
             operation: (accumulator: number, value: number) => number;
             postProcess?: (options: { values: MemoryBuffer, dimSize: number }) => void;
             needsShareCounts?: boolean;
+            needsNonZeroProducts?: boolean;
             gradientFn: (options: {
                 outputValue: MemoryBuffer,
                 originalValue: MemoryBuffer,
                 dimSize: number,
                 shareCounts: MemoryBuffer,
+                nonZeroProducts: MemoryBuffer,
                 realIndex: number,
                 outIndex: number
             }) => number;
@@ -1462,10 +1526,13 @@ export class Tensor {
             return keepDims ? reducedThis : reducedThis.squeeze(dims);
         }
 
+        // Handle negative indices and out of bound dims for a single dim
+        dims = Tensor.normalizeDims([dims], tensor.shape.length)[0];
+
         const dimSize = tensor.shape[dims];
         const outputShape = tensor.shape.map((dim, i) => dims === i ? 1 : dim);
         const outputStrides = Tensor.getStrides(outputShape);
-        const outputSize = tensor.numel / dimSize;
+        const outputSize = Tensor.shapeToSize(outputShape);
         const outputValue = new TypedArray[tensor.dtype](outputSize).fill(config.identity);
         const originalSize = tensor.numel;
         const originalValue = tensor.value;
@@ -1507,9 +1574,11 @@ export class Tensor {
             out.children.push(tensor);
             out.gradFn = () => {
                 let shareCounts = new TypedArray[tensor.dtype]();
+                let nonZeroProducts = new TypedArray[tensor.dtype]();
 
-                if (config.needsShareCounts) {
-                    shareCounts = new TypedArray[tensor.dtype](outputSize).fill(0);
+                if (config.needsShareCounts || config.needsNonZeroProducts) {
+                    if (config.needsShareCounts) shareCounts = new TypedArray[tensor.dtype](outputSize).fill(0);
+                    if (config.needsNonZeroProducts) nonZeroProducts = new TypedArray[tensor.dtype](outputSize).fill(1);
 
                     for (let flatIndex = 0; flatIndex < originalSize; flatIndex++) {
                         // Convert linear index to coordinates using contiguous strides
@@ -1522,8 +1591,17 @@ export class Tensor {
                         coords[dims] = 0;
                         const outFlatIndex = Tensor.coordsToIndex(coords, outputStrides);
 
-                        // We collect how many elements share the same max value first
-                        shareCounts[outFlatIndex] += outputValue[outFlatIndex] === originalValue[realFlatIndex] ? 1 : 0;
+                        const value = originalValue[realFlatIndex];
+
+                        if (config.needsShareCounts) {
+                            // We collect how many elements share the same max value first
+                            shareCounts[outFlatIndex] += outputValue[outFlatIndex] === value ? 1 : 0;
+                        }
+
+                        if (config.needsNonZeroProducts && value !== 0) {
+                            // Product of the nonzero elements, for prod's gradient when a slice has one zero
+                            nonZeroProducts[outFlatIndex] *= value;
+                        }
                     }
                 }
 
@@ -1545,6 +1623,7 @@ export class Tensor {
                         originalValue: tensor.value,
                         dimSize,
                         shareCounts,
+                        nonZeroProducts,
                         realIndex: realFlatIndex,
                         outIndex: outFlatIndex
                     });
@@ -1663,8 +1742,17 @@ export class Tensor {
         return Tensor.reduce(this, dims, keepDims, {
             identity: 1,
             operation: (a, b) => a * b,
-            gradientFn: ({ outputValue, originalValue, realIndex, outIndex }) =>
-                outputValue[outIndex] / originalValue[realIndex]
+            needsShareCounts: true,
+            needsNonZeroProducts: true,
+            gradientFn: ({ outputValue, originalValue, shareCounts, nonZeroProducts, realIndex, outIndex }) => {
+                const value = originalValue[realIndex];
+
+                // No zero in the slice: the product of the others is product / value
+                if (outputValue[outIndex] !== 0) return outputValue[outIndex] / value;
+
+                // Exactly one zero: it gets the product of the others, everything else gets 0. Two or more zeros: all 0
+                return value === 0 && shareCounts[outIndex] === 1 ? nonZeroProducts[outIndex] : 0;
+            }
         });
     }
 
@@ -1713,10 +1801,9 @@ export class Tensor {
 
     // Tensor variance reduction
     var(dims?: number[] | number, keepDims: boolean = false): Tensor {
-        const meanXSquared = this.square().mean(dims, keepDims);
-        const meanXSquaredExpanded = this.mean(dims, keepDims).square();
+        const mean = this.mean(dims, true);
 
-        return meanXSquared.sub(meanXSquaredExpanded);
+        return this.sub(mean).square().mean(dims, keepDims);
     }
 
     // Tensor standard deviation reduction
@@ -1755,8 +1842,8 @@ export class Tensor {
             throw new Error("Dimension does not exist to apply softmin");
         }
 
-        const maxVals = this.max(dim, true);
-        const shifted = maxVals.sub(this);
+        const minVals = this.min(dim, true);
+        const shifted = minVals.sub(this);
         const expVals = shifted.exp();
         const sumExp = expVals.sum(dim, true);
         return expVals.div(sumExp);
@@ -1775,8 +1862,9 @@ export class Tensor {
         }
 
         const max = this.max(dim, true);
+        const shift = max.maskedFill(max.abs().eq(Infinity), 0);
 
-        return max.add(this.sub(max).exp().sum(dim, true).log());
+        return shift.add(this.sub(shift).exp().sum(dim, true).log());
     }
 
     // Tensor (stable) logsumexp
@@ -1852,8 +1940,8 @@ export class Tensor {
         return this.elementWiseABDAG(
             other,
             (a, b) => a ** b,
-            (self, other, outGrad) => outGrad.mul(other.mul(self.pow(other.sub(1)))),
-            (self, other, outGrad) => outGrad.mul(self.pow(other).mul(self.log()))
+            (self, other, outGrad) => outGrad.mul(other.mul(self.pow(other.sub(1))).maskedFill(other.eq(0), 0)),
+            (self, other, outGrad) => outGrad.mul(self.pow(other).mul(self.log()).maskedFill(self.eq(0).logicalAnd(other.ge(0)), 0))
         );
     }
 
@@ -1873,7 +1961,13 @@ export class Tensor {
     remainder(other: TensorValue | Tensor): Tensor {
         return this.elementWiseABDAG(
             other,
-            (a, b) => a % b
+            (a, b) => {
+                // Floored modulo like torch.remainder: the result has the sign of the divisor
+                const r = a % b;
+                return r !== 0 && (r < 0) !== (b < 0) ? r + b : r;
+            },
+            (self, other, outGrad) => outGrad,
+            (self, other, outGrad) => outGrad.mul(self.div(other).floor().neg())
         );
     }
 
@@ -1941,7 +2035,7 @@ export class Tensor {
     logicalAnd(other: TensorValue | Tensor): Tensor {
         return this.elementWiseABDAG(
             other,
-            (a, b) => a === 1 && b === 1 ? 1 : 0
+            (a, b) => a !== 0 && b !== 0 ? 1 : 0
         );
     }
 
@@ -1949,7 +2043,7 @@ export class Tensor {
     logicalOr(other: TensorValue | Tensor): Tensor {
         return this.elementWiseABDAG(
             other,
-            (a, b) => a === 1 || b === 1 ? 1 : 0
+            (a, b) => a !== 0 || b !== 0 ? 1 : 0
         );
     }
 
@@ -1957,14 +2051,14 @@ export class Tensor {
     logicalXor(other: TensorValue | Tensor): Tensor {
         return this.elementWiseABDAG(
             other,
-            (a, b) => (a === 1 || b === 1) && a !== b ? 1 : 0
+            (a, b) => (a !== 0) !== (b !== 0) ? 1 : 0
         );
     }
 
     // Tensor element-wise logical not
     logicalNot(): Tensor {
         return this.elementWiseSelfDAG(
-            (a) => a === 1 ? 0 : 1
+            (a) => a === 0 ? 1 : 0
         );
     }
 
@@ -2346,7 +2440,7 @@ export class Tensor {
     // Tensor element-wise softplus
     softplus(): Tensor {
         return this.elementWiseSelfDAG(
-            (a) => Math.log1p(Math.exp(a)),
+            (a) => a > 20 ? a : Math.log1p(Math.exp(a)),
             (self, outGrad) => outGrad.mul(self.sigmoid())
         );
     }
@@ -2405,7 +2499,7 @@ export class Tensor {
 
                     const xOverSqrt2 = self.div(sqrt2);
                     const erfVal = xOverSqrt2.erf();
-                    const phi = xOverSqrt2.square().neg().exp().div(sqrt2OverPi);
+                    const phi = xOverSqrt2.square().neg().exp().div(Math.sqrt(2 * Math.PI));
 
                     const derivative = erfVal.add(1).mul(0.5).add(self.mul(phi));
                     return outGrad.mul(derivative);
@@ -2499,7 +2593,8 @@ export class Tensor {
     // Tensor element-wise fraction portion
     frac(): Tensor {
         return this.elementWiseSelfDAG(
-            (a) => a - Math.floor(a)
+            (a) => a - Math.trunc(a),
+            (self, outGrad) => outGrad
         );
     }
 
@@ -2549,6 +2644,57 @@ export class Tensor {
         return this.mul(other).sum();
     }
 
+    // Matmul kernel util
+    static matmulKernel(
+        a: MemoryBuffer, aOffset: number, aRowStride: number, aColStride: number,
+        b: MemoryBuffer, bOffset: number, bRowStride: number, bColStride: number,
+        c: MemoryBuffer, cOffset: number,
+        rows: number, inner: number, cols: number
+    ): void {
+        const blockRows = 32;
+
+        if (bRowStride === 1 && bColStride !== 1) {
+            // B is stored column by column (like the transposed weight in linear) - every output is a
+            // dot product of a row of A and a column of B, and the column is consecutive in memory
+            for (let rowStart = 0; rowStart < rows; rowStart += blockRows) {
+                const rowEnd = Math.min(rows, rowStart + blockRows);
+
+                for (let j = 0; j < cols; j++) {
+                    const bColOffset = bOffset + j * bColStride;
+
+                    for (let i = rowStart; i < rowEnd; i++) {
+                        const aRowOffset = aOffset + i * aRowStride;
+                        let sum = 0;
+
+                        for (let k = 0; k < inner; k++) {
+                            sum += a[aRowOffset + k * aColStride] * b[bColOffset + k];
+                        }
+
+                        c[cOffset + i * cols + j] += sum;
+                    }
+                }
+            }
+        } else {
+            // Otherwise add A[i][k] * (row k of B) into row i of C, which walks rows of B and C in order
+            for (let rowStart = 0; rowStart < rows; rowStart += blockRows) {
+                const rowEnd = Math.min(rows, rowStart + blockRows);
+
+                for (let k = 0; k < inner; k++) {
+                    const bRowOffset = bOffset + k * bRowStride;
+
+                    for (let i = rowStart; i < rowEnd; i++) {
+                        const aVal = a[aOffset + i * aRowStride + k * aColStride];
+                        const cRowOffset = cOffset + i * cols;
+
+                        for (let j = 0; j < cols; j++) {
+                            c[cRowOffset + j] += aVal * b[bRowOffset + j * bColStride];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Matrix multiplication
     mm(other: TensorValue | Tensor): Tensor {
         other = this.handleOther(other);
@@ -2574,19 +2720,12 @@ export class Tensor {
         const matCSize = matARows * matBCols;
         const matC = new TypedArray[matCDtype](matCSize).fill(0);
 
-        for (let i = 0; i < matARows; i++) {
-            const aRowOffset = i * matAStrides[0] + this.offset;
-            const cRowOffset = i * matBCols;
-
-            for (let k = 0; k < matACols; k++) {
-                const aVal = matA[aRowOffset + k * matAStrides[1]];
-                const bRowOffset = k * matBStrides[0] + other.offset;
-
-                for (let j = 0; j < matBCols; j++) {
-                    matC[cRowOffset + j] += aVal * matB[bRowOffset + j * matBStrides[1]];
-                }
-            }
-        }
+        Tensor.matmulKernel(
+            matA, this.offset, matAStrides[0], matAStrides[1],
+            matB, other.offset, matBStrides[0], matBStrides[1],
+            matC, 0,
+            matARows, matACols, matBCols
+        );
 
         const out = new Tensor(matC, {
             shape: [matARows, matBCols],
@@ -2653,19 +2792,12 @@ export class Tensor {
             const bQOffset = q * batchBStrides[0] + other.offset;
             const cQOffset = q * matrixSize;
 
-            for (let i = 0; i < batchARows; i++) {
-                const aRowOffset = aQOffset + i * batchAStrides[1];
-                const cRowOffset = cQOffset + i * batchBCols;
-
-                for (let k = 0; k < batchACols; k++) {
-                    const aVal = batchA[aRowOffset + k * batchAStrides[2]];
-                    const bRowOffset = bQOffset + k * batchBStrides[1];
-
-                    for (let j = 0; j < batchBCols; j++) {
-                        batchC[cRowOffset + j] += aVal * batchB[bRowOffset + j * batchBStrides[2]];
-                    }
-                }
-            }
+            Tensor.matmulKernel(
+                batchA, aQOffset, batchAStrides[1], batchAStrides[2],
+                batchB, bQOffset, batchBStrides[1], batchBStrides[2],
+                batchC, cQOffset,
+                batchARows, batchACols, batchBCols
+            );
         }
 
         const out = new Tensor(batchC, {
@@ -2770,8 +2902,6 @@ export class Tensor {
             const outputOffsetStrides = outputStrides.slice(0, -2);
 
             // Loop through outer dims and do matmul on two outer-most dims
-            const outputRowStride = outputStrides[lastDim - 1];
-            const outputColStride = outputStrides[lastDim];
             const selfRowStride = selfStrides[lastDim - 1];
             const selfColStride = selfStrides[lastDim];
             const otherRowStride = otherStrides[lastDim - 1];
@@ -2783,20 +2913,12 @@ export class Tensor {
                 const selfBatchOffset = Tensor.coordsToUnbroadcastedIndex(coords, selfOffsetShape, selfOffsetStrides) + this.offset;
                 const otherBatchOffset = Tensor.coordsToUnbroadcastedIndex(coords, otherOffsetShape, otherOffsetStrides) + other.offset;
 
-                for (let i = 0; i < batchARows; i++) {
-                    const selfRowOffset = selfBatchOffset + i * selfRowStride;
-                    const outRowOffset = outBatchOffset + i * outputRowStride;
-
-                    for (let k = 0; k < batchACols; k++) {
-                        const aVal = batchA[selfRowOffset + k * selfColStride];
-                        const otherRowOffset = otherBatchOffset + k * otherRowStride;
-
-                        for (let j = 0; j < batchBCols; j++) {
-                            outputValue[outRowOffset + j * outputColStride] +=
-                                aVal * batchB[otherRowOffset + j * otherColStride];
-                        }
-                    }
-                }
+                Tensor.matmulKernel(
+                    batchA, selfBatchOffset, selfRowStride, selfColStride,
+                    batchB, otherBatchOffset, otherRowStride, otherColStride,
+                    outputValue, outBatchOffset,
+                    batchARows, batchACols, batchBCols
+                );
             }
 
             const out = new Tensor(outputValue, {
@@ -2829,6 +2951,10 @@ export class Tensor {
                     if (other.requiresGrad) Tensor.addGrad(other, selfWithGrad.transpose(-2, -1).matmul(outGrad));
                 };
             }
+
+            // Drop the dim added for a 1D operand, like torch.matmul
+            if (isOther1D) return out.squeeze(-1);
+            if (isThis1D) return out.squeeze(-2);
 
             return out;
         }
@@ -3017,12 +3143,14 @@ export class Tensor {
         x = this.handleOther(x);
         y = this.handleOther(y);
 
-        return this.mul(x).add(this.neg().add(1).mul(y));
+        return x.maskedFill(this.eq(0), 0).add(y.maskedFill(this.ne(0), 0));
     }
 
     // Dropout
     dropout(rate: number): Tensor {
         if (!Tensor.training || rate === 0) return this;
+
+        if (rate === 1) return this.mul(0);
 
         const keepRate = 1 - rate;
         const uniform = Tensor.randLike(this);
@@ -3060,7 +3188,7 @@ export class Tensor {
             dtype: this.dtype
         });
 
-        return this.mul(mask);
+        return this.maskedFill(mask.eq(0), 0);
     }
 
     // Get the lower triangular part with respect to main diagonal
@@ -3092,14 +3220,16 @@ export class Tensor {
             dtype: this.dtype
         });
 
-        return this.mul(mask);
+        return this.maskedFill(mask.eq(0), 0);
     }
 
     // Fill specific positions of this tensor with a value through a mask
     maskedFill(mask: Tensor | TensorValue, value: number): Tensor {
-        mask = this.handleOther(mask);
-
-        return this.mul(mask.logicalNot()).add(mask.mul(value));
+        return this.elementWiseABDAG(
+            mask,
+            (a, m) => m !== 0 ? value : a,
+            (self, mask, outGrad) => outGrad.mul(mask.eq(0))
+        );
     }
 
     // Multinomial sampling
@@ -3491,7 +3621,7 @@ export class Tensor {
         if (shape.length === 0) return new Tensor(num, options);
 
         const outputSize = Tensor.shapeToSize(shape);
-        const outputValue = new Array(outputSize).fill(num);
+        const outputValue = new TypedArray[options.dtype ?? "float32"](outputSize).fill(num);
 
         return new Tensor(outputValue, {
             shape,
@@ -3510,7 +3640,7 @@ export class Tensor {
             ...options
         });
 
-        return new Tensor(new Array(tensor.numel).fill(num), {
+        return new Tensor(new TypedArray[options.dtype ?? tensor.dtype](tensor.numel).fill(num), {
             shape: tensor.shape,
             offset: 0,
             numel: tensor.numel,
@@ -3525,7 +3655,7 @@ export class Tensor {
         if (typeof shape === "undefined" || shape.length === 0) return new Tensor(1, options);
 
         const outputSize = Tensor.shapeToSize(shape);
-        const outputValue = new Array(outputSize).fill(1);
+        const outputValue = new TypedArray[options.dtype ?? "float32"](outputSize).fill(1);
 
         return new Tensor(outputValue, {
             shape,
@@ -3544,7 +3674,7 @@ export class Tensor {
             ...options
         });
 
-        return new Tensor(new Array(tensor.numel).fill(1), {
+        return new Tensor(new TypedArray[options.dtype ?? tensor.dtype](tensor.numel).fill(1), {
             shape: tensor.shape,
             offset: 0,
             numel: tensor.numel,
@@ -3559,7 +3689,7 @@ export class Tensor {
         if (typeof shape === "undefined" || shape.length === 0) return new Tensor(0, options);
 
         const outputSize = Tensor.shapeToSize(shape);
-        const outputValue = new Array(outputSize).fill(0);
+        const outputValue = new TypedArray[options.dtype ?? "float32"](outputSize).fill(0);
 
         return new Tensor(outputValue, {
             shape,
@@ -3578,7 +3708,7 @@ export class Tensor {
             ...options
         });
 
-        return new Tensor(new Array(tensor.numel).fill(0), {
+        return new Tensor(new TypedArray[options.dtype ?? tensor.dtype](tensor.numel).fill(0), {
             shape: tensor.shape,
             offset: 0,
             numel: tensor.numel,
@@ -3593,7 +3723,7 @@ export class Tensor {
         if (typeof shape === "undefined" || shape.length === 0) return new Tensor(randUniform(), options);
 
         const outputSize = Tensor.shapeToSize(shape);
-        const outputValue = new Array(outputSize);
+        const outputValue = new TypedArray[options.dtype ?? "float32"](outputSize);
 
         for (let index = 0; index < outputValue.length; index++) {
             outputValue[index] = randUniform();
@@ -3616,7 +3746,7 @@ export class Tensor {
             ...options
         });
 
-        const outputValue = new Array(tensor.numel);
+        const outputValue = new TypedArray[options.dtype ?? tensor.dtype](tensor.numel);
 
         for (let index = 0; index < outputValue.length; index++) {
             outputValue[index] = randUniform();
@@ -3637,7 +3767,7 @@ export class Tensor {
         if (typeof shape === "undefined" || shape.length === 0) return new Tensor(randNormal(), options);
 
         const outputSize = Tensor.shapeToSize(shape);
-        const outputValue = new Array(outputSize);
+        const outputValue = new TypedArray[options.dtype ?? "float32"](outputSize);
 
         for (let index = 0; index < outputValue.length; index++) {
             outputValue[index] = randNormal();
@@ -3660,7 +3790,7 @@ export class Tensor {
             ...options
         });
 
-        const outputValue = new Array(tensor.numel);
+        const outputValue = new TypedArray[options.dtype ?? tensor.dtype](tensor.numel);
 
         for (let index = 0; index < outputValue.length; index++) {
             outputValue[index] = randNormal();
@@ -3681,7 +3811,7 @@ export class Tensor {
         if (shape.length === 0) return new Tensor(randInt(low, high), options);
 
         const outputSize = Tensor.shapeToSize(shape);
-        const outputValue = new Array(outputSize);
+        const outputValue = new TypedArray[options.dtype ?? "int32"](outputSize);
 
         for (let index = 0; index < outputValue.length; index++) {
             outputValue[index] = randInt(low, high);
@@ -3705,7 +3835,7 @@ export class Tensor {
             ...options
         });
 
-        const outputValue = new Array(tensor.numel);
+        const outputValue = new TypedArray[options.dtype ?? tensor.dtype](tensor.numel);
 
         for (let index = 0; index < outputValue.length; index++) {
             outputValue[index] = randInt(low, high);
@@ -3723,7 +3853,7 @@ export class Tensor {
 
     // Utility to create a new tensor filled with integers from 0 to n, randomly shuffled
     static randperm(n: number, options: TensorOptions = {}): Tensor {
-        const outputValue = new Array(n);
+        const outputValue = new TypedArray[options.dtype ?? "int32"](n);
 
         for (let i = 0; i < n; i++) {
             outputValue[i] = i;
@@ -3745,7 +3875,7 @@ export class Tensor {
         if (shape.length === 0) return new Tensor(randNormal(mean, stdDev), options);
 
         const outputSize = Tensor.shapeToSize(shape);
-        const outputValue = new Array(outputSize);
+        const outputValue = new TypedArray[options.dtype ?? "float32"](outputSize);
 
         for (let index = 0; index < outputValue.length; index++) {
             outputValue[index] = randNormal(mean, stdDev);
@@ -3764,7 +3894,7 @@ export class Tensor {
         if (shape.length === 0) return new Tensor(randUniform(low, high), options);
 
         const outputSize = Tensor.shapeToSize(shape);
-        const outputValue = new Array(outputSize);
+        const outputValue = new TypedArray[options.dtype ?? "float32"](outputSize);
 
         for (let index = 0; index < outputValue.length; index++) {
             outputValue[index] = randUniform(low, high);
@@ -3787,7 +3917,7 @@ export class Tensor {
 
         const outputSize = Math.ceil((stop - start) / step);
         const outputShape = [outputSize];
-        const outputValue = new Array(outputSize);
+        const outputValue = new TypedArray[options.dtype ?? "float32"](outputSize);
 
         for (let index = 0; index < outputValue.length; index++) {
             outputValue[index] = start + step * index;
@@ -3809,7 +3939,7 @@ export class Tensor {
         }
 
         const step = (stop - start) / (steps - 1);
-        const outputValue = new Array(steps);
+        const outputValue = new TypedArray[options.dtype ?? "float32"](steps);
 
         for (let index = 0; index < steps; index++) {
             outputValue[index] = start + step * index;
@@ -3830,7 +3960,7 @@ export class Tensor {
         const outputSize = n * m;
         const outputShape = [n, m];
         const outputStrides = Tensor.getStrides(outputShape);
-        const outputValue = new Array(outputSize).fill(0);
+        const outputValue = new TypedArray[options.dtype ?? "float32"](outputSize).fill(0);
 
         for (let i = 0; i < Math.min(n, m); i++) {
             outputValue[i * outputStrides[0] + i * outputStrides[1]] = 1;
@@ -3854,22 +3984,30 @@ export class Tensor {
         const topo: Tensor[] = [];
         const visited: Set<Tensor> = new Set();
 
-        function build(node: Tensor) {
-            // Only collects unvisited node and node that requires gradient
-            if (!visited.has(node) && node.requiresGrad && !Tensor.noGrad) {
-                visited.add(node);
+        // Iterative post-order DFS: recursion overflows the call stack on long graphs
+        const stack: [Tensor, boolean][] = [[this, false]];
 
-                // Reset grad to zeros if specified
-                if (zeroGrad) {
-                    delete node.grad;
-                }
+        while (stack.length > 0) {
+            const [node, childrenDone] = stack.pop()!;
 
-                for (let child of node.children) build(child);
+            if (childrenDone) {
                 topo.push(node);
+                continue;
             }
-        }
 
-        build(this);
+            // Only collects unvisited node and node that requires gradient
+            if (visited.has(node) || !node.requiresGrad || Tensor.noGrad) continue;
+
+            visited.add(node);
+
+            // Reset grad to zeros if specified
+            if (zeroGrad) {
+                delete node.grad;
+            }
+
+            stack.push([node, true]);
+            for (const child of node.children) stack.push([child, false]);
+        }
 
         // Feed backward to calculate gradient
         this.grad = Tensor.onesLike(this);
@@ -3916,6 +4054,8 @@ export class Tensor {
 
     // Returns the nicely Pytorch-like formatted string form
     toString(): string {
+        if (this.numel === 0) return this.shape.length === 1 ? "tensor([])" : `tensor([], shape=[${this.shape}])`;
+
         const val = this.val();
 
         // Format a single number
@@ -3995,7 +4135,7 @@ export class Tensor {
         let out;
 
         if (this.shape.length === 0) {
-            out = new Tensor(this.value, {
+            out = new Tensor(this.value[0], {
                 shape: [],
                 strides: [],
                 offset: 0,
@@ -4014,11 +4154,10 @@ export class Tensor {
                     outputValue[index] = this.value[this.offset + index];
                 }
             } else {
-                for (let index = 0; index < outputSize; index++) {
-                    const outputCoords = Tensor.indexToCoords(index, outputStrides);
-                    const originalIndex = Tensor.coordsToIndex(outputCoords, this.strides);
+                const indices = Tensor.stridedIndices(this.shape, this.strides, this.offset);
 
-                    outputValue[index] = this.value[this.offset + originalIndex];
+                for (let index = 0; index < outputSize; index++) {
+                    outputValue[index] = this.value[indices[index]];
                 }
             }
 
@@ -4072,7 +4211,7 @@ export class Tensor {
     cast(dtype: dtype): Tensor {
         if (this.dtype === dtype) return this;
 
-        return new Tensor(this.value, {
+        const out = new Tensor(this.value, {
             shape: this.shape,
             strides: this.strides,
             offset: this.offset,
@@ -4080,6 +4219,18 @@ export class Tensor {
             device: this.device,
             dtype: dtype
         });
+
+        // Like PyTorch, only casts to a float dtype are differentiable
+        if (this.requiresGrad && dtype.startsWith("float")) {
+            out.requiresGrad = true;
+            out.children.push(this);
+            out.gradFn = () => {
+                // addGrad casts the gradient back to this tensor's dtype
+                Tensor.addGrad(this, out.grad as Tensor);
+            };
+        }
+
+        return out;
     }
 
     // Aliases for type casting
