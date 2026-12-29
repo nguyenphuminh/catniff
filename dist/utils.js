@@ -24,18 +24,49 @@ function erf(x) {
 }
 // Complementary error function
 function erfc(x) {
-    return 1 - erf(x);
+    const z = Math.abs(x);
+    const t = 1 / (1 + 0.5 * z);
+    const r = t * Math.exp(-z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 +
+        t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 +
+            t * (-0.82215223 + t * 0.17087277)))))))));
+    return x >= 0 ? r : 2 - r;
 }
-// Inverse error function using Winitzki approximation
+// Inverse error function using Giles' single-precision approximation
+// ("Approximating the erfinv function", GPU Computing Gems, 2011)
 function erfinv(x) {
-    if (Math.abs(x) >= 1)
-        throw new Error("Input must be in range (-1, 1)");
-    const a = 0.147;
-    const ln = Math.log(1 - x * x);
-    const part1 = 2 / (Math.PI * a) + ln / 2;
-    const part2 = ln / a;
-    const sign = x >= 0 ? 1 : -1;
-    return sign * Math.sqrt(-part1 + Math.sqrt(part1 * part1 - part2));
+    if (x === 1)
+        return Infinity;
+    if (x === -1)
+        return -Infinity;
+    if (!(Math.abs(x) < 1))
+        return NaN;
+    let w = -Math.log((1 - x) * (1 + x));
+    let p;
+    if (w < 5) {
+        w -= 2.5;
+        p = 2.81022636e-08;
+        p = 3.43273939e-07 + p * w;
+        p = -3.5233877e-06 + p * w;
+        p = -4.39150654e-06 + p * w;
+        p = 0.00021858087 + p * w;
+        p = -0.00125372503 + p * w;
+        p = -0.00417768164 + p * w;
+        p = 0.246640727 + p * w;
+        p = 1.50140941 + p * w;
+    }
+    else {
+        w = Math.sqrt(w) - 3;
+        p = -0.000200214257;
+        p = 0.000100950558 + p * w;
+        p = 0.00134934322 + p * w;
+        p = -0.00367342844 + p * w;
+        p = 0.00573950773 + p * w;
+        p = -0.0076224613 + p * w;
+        p = 0.00943887047 + p * w;
+        p = 1.00167406 + p * w;
+        p = 2.83297682 + p * w;
+    }
+    return p * x;
 }
 // Generate a random number with uniform distribution
 function randUniform(low = 0, high = 1) {

@@ -210,13 +210,13 @@ class BatchNorm {
                 const exponentialAverageFactor = this.momentum;
                 this.runningMean = this.runningMean
                     .mul(1 - exponentialAverageFactor)
-                    .add(mean.squeeze().mul(exponentialAverageFactor));
+                    .add(mean.detach().squeeze().mul(exponentialAverageFactor));
                 // Use unbiased variance for running estimate
                 const n = input.shape.reduce((acc, val, idx) => idx === 1 ? acc : acc * val, 1);
                 const unbiasingFactor = n / (n - 1);
                 this.runningVar = this.runningVar
                     .mul(1 - exponentialAverageFactor)
-                    .add(variance.squeeze().mul(exponentialAverageFactor * unbiasingFactor));
+                    .add(variance.detach().squeeze().mul(exponentialAverageFactor * unbiasingFactor));
                 this.numBatchesTracked++;
             }
         }
@@ -445,7 +445,7 @@ const state = {
                 continue;
             const value = model[key];
             const fullKey = prefix ? `${prefix}.${key}` : key;
-            if (value instanceof core_1.Tensor && stateDict[fullKey]) {
+            if (value instanceof core_1.Tensor && stateDict[fullKey] !== undefined) {
                 value.replace(new core_1.Tensor(stateDict[fullKey], { device: value.device }));
             }
             else if (typeof value === "object" && value !== null) {
